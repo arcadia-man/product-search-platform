@@ -3,4 +3,5 @@
 .vscode/
 target/
 .env
+/env.json
 *.log

@@ -42,10 +42,10 @@ jobs:
           cache-dependency-path: "**/pom.xml"
 
       - name: Compile and run hermetic unit tests
-        run: mvn -B -ntp -f ${{ matrix.service }}/pom.xml test
+        run: bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f ${{ matrix.service }}/pom.xml test
 
       - name: Verify package artifact creation
-        run: mvn -B -ntp -f ${{ matrix.service }}/pom.xml package -DskipTests
+        run: bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f ${{ matrix.service }}/pom.xml package -DskipTests
 
   # =========================================================================
   # Stage 2: Code Quality & Static Analysis (SonarQube Ready)
@@ -70,8 +70,8 @@ jobs:
 
       - name: Verify clean compilation and check warnings
         run: |
-          mvn -B -ntp -f product-service/pom.xml compile
-          mvn -B -ntp -f search-indexer/pom.xml compile
+          bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f product-service/pom.xml compile
+          bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f search-indexer/pom.xml compile
 
       - name: SonarQube / Quality Gate (if SONAR_TOKEN configured)
         if: env.SONAR_TOKEN != ''
