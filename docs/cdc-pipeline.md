@@ -30,8 +30,8 @@ Full sync does not use Kafka or a product-service endpoint.
 The connector template captures these tables:
 
 `products`, `brands`, `categories`, `product_categories`, `product_variants`,
-`product_prices`, `product_components`, `product_attributes`, `inventory`, and
-`warehouses`.
+`product_prices`, `components`, `product_components`, `product_attributes`,
+`inventory`, and `warehouses`.
 
 The connector uses database `product_search`, topic prefix `product-search`,
 and `snapshot.mode=initial`. Its RegexRouter SMT routes the matching
@@ -67,29 +67,33 @@ search-indexer.full-sync-on-startup=false
 search-indexer.cdc.enabled=false
 ```
 
-Start the local Kafka and Debezium Connect services:
+Start OpenSearch, Kafka, Debezium Connect, and Kafka UI together:
 
 ```bash
-docker compose -f infrastructure/kafka/docker-compose.yml up -d
+docker compose -p kafka -f infrastructure/docker-compose.yml up -d
 ```
 
-Configure MySQL row-based binlogging and a connector user with the required
-read and replication privileges. Replace the credential placeholders and
-ensure `database.hostname` in
-[`mysql-connector.example.json`](../infrastructure/kafka/mysql-connector.example.json)
-is reachable from the Connect container. Register the connector with Connect
-on port 8083:
+Kafka UI is available at `http://localhost:8091` and connects to the
+`product-search` Kafka cluster.
+
+MySQL remains external. Configure its server with `log_bin=ON`,
+`binlog_format=ROW`, `binlog_row_image=FULL`, and a unique nonzero `server_id`.
+The bootstrap script checks these settings, creates/resets the CDC account
+with the configured credentials, and registers or updates the connector from
+the JSON file supplied by `--env`:
 
 ```bash
-curl -X POST http://localhost:8083/connectors \
-  -H 'Content-Type: application/json' \
-  --data @infrastructure/kafka/mysql-connector.example.json
+cp infrastructure/env.example.json env.json
+# Edit env.json for your local MySQL and Debezium settings.
+bash infrastructure/kafka/bootstrap-mysql-cdc.sh --env env.json
 ```
 
-For initial setup, enable both flags so the startup runner performs the full
-sync before starting the CDC listener. For normal CDC operation, disable full
-sync and keep CDC enabled. A standalone rebuild uses full sync enabled and CDC
-disabled. To run both startup steps:
+The local `env.json` is ignored by Git and keeps passwords out of tracked
+files. The script uses `jq` and the MySQL CLI to read the config and bootstrap
+the account. Run product-service first so Flyway has created the catalog
+tables. Then, for
+initial setup, enable both indexer flags so it performs the full sync before
+starting the CDC listener:
 
 ```bash
 DB_URL=jdbc:mysql://localhost:3306/product_search \
@@ -97,6 +101,9 @@ DB_USER=root DB_PASSWORD=your-password \
 mvn -f search-indexer/pom.xml spring-boot:run \
   '-Dspring-boot.run.arguments=--search-indexer.full-sync-on-startup=true,--search-indexer.cdc.enabled=true'
 ```
+
+For later restarts, leave full sync disabled and keep CDC enabled. A standalone
+rebuild uses full sync enabled and CDC disabled.
 
 The indexer reads:
 

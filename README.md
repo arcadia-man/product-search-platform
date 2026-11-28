@@ -67,8 +67,8 @@ See [architecture](docs/architecture.md) for boundaries and decisions.
 
 ## Local setup
 
-Requirements: Java 21, Maven, Docker, and a MySQL server reachable on port
-3306. MySQL is not included in the repository's Compose files.
+Requirements: Java 21, Maven, Docker Compose, and a MySQL server reachable on
+port 3306. MySQL remains external so existing catalog data is preserved.
 
 1. Create the database:
 
@@ -85,11 +85,14 @@ Requirements: Java 21, Maven, Docker, and a MySQL server reachable on port
    export SPRING_DATASOURCE_PASSWORD=your-password
    ```
 
-3. Start OpenSearch:
+3. Start OpenSearch, Kafka, Debezium Connect, and Kafka UI with the single
+   infrastructure Compose file:
 
    ```bash
-   docker compose -f infrastructure/opensearch/docker-compose.yml up -d
+   docker compose -p kafka -f infrastructure/docker-compose.yml up -d
    ```
+
+   Kafka UI is available at `http://localhost:8091`.
 
 4. Start product-service. Flyway applies the catalog migrations and seed data:
 
@@ -113,6 +116,36 @@ Search-indexer defaults are in
 [`application.properties`](search-indexer/src/main/resources/application.properties).
 Full sync and CDC are disabled by default. For Kafka/CDC setup, follow
 [cdc-pipeline](docs/cdc-pipeline.md).
+
+### Optional: enable CDC
+
+The external MySQL server must have `log_bin=ON`, `binlog_format=ROW`,
+`binlog_row_image=FULL`, and a unique nonzero `server_id`. Configure these under
+`[mysqld]` in the MySQL server config and restart MySQL. After product-service
+has applied the Flyway migrations, run the tracked bootstrap script. It checks
+the binlog settings, creates a least-privilege CDC account, and registers the
+connector with the local Debezium Connect service:
+
+```bash
+cp infrastructure/env.example.json env.json
+# Edit env.json with your MySQL admin and CDC passwords.
+bash infrastructure/kafka/bootstrap-mysql-cdc.sh --env env.json
+```
+
+`env.json` is ignored by Git. It contains bootstrap connection settings and
+Debezium connector settings in one place. The bootstrap script requires `jq`
+to read it, plus the MySQL CLI and curl. The configured CDC password remains
+the same on subsequent runs.
+
+Start the indexer with both startup actions enabled (full sync first, then
+CDC consumption):
+
+```bash
+DB_URL=jdbc:mysql://localhost:3306/product_search \
+DB_USER=root DB_PASSWORD=your-password \
+mvn -f search-indexer/pom.xml spring-boot:run \
+  '-Dspring-boot.run.arguments=--search-indexer.full-sync-on-startup=true,--search-indexer.cdc.enabled=true'
+```
 
 ## API routes
 
