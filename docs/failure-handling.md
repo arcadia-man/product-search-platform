@@ -4,19 +4,33 @@
 
 | Condition | Current behavior |
 |---|---|
-| OpenSearch or projection reload fails | Listener throws; record is not acknowledged |
-| Retryable processing failure | Fixed 1-second delay; 3 retries by default |
-| Retries exhausted | Publish original record to `product-changes.DLT`, partition 0 |
-| DLQ publish fails | Error is surfaced; recovered record is not committed |
-| Duplicate/replayed event | Product ID is the document `_id`; upsert is idempotent |
-| Deleted product | Reload finds no current row; indexer deletes its document |
+| OpenSearch or projection reload fails (transient / 429 / 5xx) | Worker barrier throws; batch is not acknowledged |
+| Processing failure (transient) | Exponential retry delay with 50%-150% jitter, starting at 1 second and capped at 30 seconds; 10 retries by default |
+| Poison product (malformed JSON / unsupported table / 4xx OpenSearch item error) | Isolated immediately to `product-changes.DLT`, partition 0; healthy products in the batch proceed |
+| Retries exhausted | Publish remaining batch records to `product-changes.DLT`, partition 0 |
+| DLQ publish fails | Error is surfaced; batch/recovered record is not committed |
+| Duplicate/replayed event | Coalesced per batch; product ID is the document `_id`, so upsert is idempotent |
+| Deleted product | Reload finds no current row; bulk request deletes its document |
 | Null-value tombstone | Acknowledged without a projection update |
 
 Consumer auto-commit is disabled. Acknowledgment mode is `MANUAL_IMMEDIATE`;
-the listener acknowledges only after processing succeeds. Listener concurrency
-defaults to 2, `max.poll.records` to 50, and `max.poll.interval.ms` to 600000.
-Processing is synchronous, so a slow OpenSearch write slows consumption rather
-than growing an unbounded in-memory queue.
+the batch listener acknowledges only after the sharded worker barrier finishes
+all chunks. Kafka listener concurrency defaults to 1 (and should stay bounded by
+partition count), `max.poll.records` defaults to 100, and `ShardedWorkerPool`
+fans out deduplicated product IDs across 4 bounded single-threaded shard lanes
+(`productId % workerThreads`) using `processing-batch-size=50` per bulk call.
+Each lane has a bounded queue (`worker-queue-capacity=32`) with blocking
+backpressure, and the consumer awaits all shard futures before acknowledging,
+so slow OpenSearch writes naturally throttle Kafka polling rather than growing
+an unbounded in-memory queue.
+
+Same-key ordering is preserved across worker lanes and partitions because a given
+`productId` always hashes to the same single-threaded lane. Poison records
+(parse errors, unsupported tables, or 4xx document errors) are isolated to
+`product-changes.DLT` per record so healthy products in the batch are not
+blocked, while cluster-wide transient errors (`IOException`, `429`, `5xx`, MySQL
+connectivity) trigger bounded exponential backoff with jitter via
+`DefaultErrorHandler`.
 
 The consumer logs the topic, partition, and offset for processing failures.
 Full-sync batch progress/completion and product-service OpenSearch

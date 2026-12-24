@@ -115,9 +115,24 @@ The indexer reads:
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` |
 | `search-indexer.cdc.topic` | `product-changes` |
 | `search-indexer.cdc.dlt-topic` | `product-changes.DLT` |
+| `search-indexer.cdc.concurrency` | `1` |
+| `search-indexer.worker-threads` | `4` |
+| `search-indexer.worker-queue-capacity` | `32` |
+| `search-indexer.cdc.processing-batch-size` | `50` |
+| `spring.kafka.consumer.max-poll-records` | `100` |
+| CDC retry policy | 10 retries; exponential backoff from 1s to 30s with jitter |
 
 Configuration source:
 [`search-indexer/src/main/resources/application.properties`](../search-indexer/src/main/resources/application.properties).
+
+CDC processing uses batch consumption (`max.poll.records=100`), deduplicates
+affected product IDs across the batch, shards work by `productId % workerThreads`
+onto bounded single-threaded lanes (`ShardedWorkerPool`), and writes via bulk
+projection queries and OpenSearch `_bulk` requests before acknowledging offsets.
+This scales throughput across worker threads without inflating Kafka consumer
+concurrency beyond the topic's partition count. Poison records isolate directly
+to the DLT, while transient failures trigger bounded exponential backoff with
+jitter. See [failure handling](failure-handling.md) for recovery details.
 
 ## Boundaries and verification
 
