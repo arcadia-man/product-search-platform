@@ -1,5 +1,8 @@
 package com.productsearch.product_service.controller;
 
+import java.util.function.Supplier;
+
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
@@ -17,17 +20,38 @@ import com.productsearch.product_service.service.ProductOpenSearchService;
 import com.productsearch.product_service.service.ProductSearchService;
 import com.productsearch.product_service.service.ProductSuggestionService;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
 
 @RestController
 @RequestMapping("/api/v1/products")
-@RequiredArgsConstructor
 public class ProductController {
 
     private final ProductSearchService productSearchService;
     private final ProductSuggestionService productSuggestionService;
     private final ProductOpenSearchService productOpenSearchService;
+    private final MeterRegistry meterRegistry;
+
+    public ProductController(
+            ProductSearchService productSearchService,
+            ProductSuggestionService productSuggestionService,
+            ProductOpenSearchService productOpenSearchService) {
+        this(productSearchService, productSuggestionService, productOpenSearchService, new SimpleMeterRegistry());
+    }
+
+    @Autowired
+    public ProductController(
+            ProductSearchService productSearchService,
+            ProductSuggestionService productSuggestionService,
+            ProductOpenSearchService productOpenSearchService,
+            MeterRegistry meterRegistry) {
+        this.productSearchService = productSearchService;
+        this.productSuggestionService = productSuggestionService;
+        this.productOpenSearchService = productOpenSearchService;
+        this.meterRegistry = meterRegistry;
+    }
 
     @GetMapping("/search/db")
     public Page<ProductResponse> searchProducts(
@@ -38,13 +62,13 @@ public class ProductController {
                     direction = Sort.Direction.DESC
             ) Pageable pageable
     ) {
-        return productSearchService.search(request, pageable);
+        return timed("product.search.duration", "db", () -> productSearchService.search(request, pageable));
     }
 
-    @GetMapping("/suggestions")
+    @GetMapping({"/suggestions", "/suggestions/db"})
     public ProductSuggestionsResponse getSuggestions(
             @RequestParam("q") String keyword) {
-        return productSuggestionService.getSuggestions(keyword);
+        return timed("product.suggestions.duration", "db", () -> productSuggestionService.getSuggestions(keyword));
     }
 
     @GetMapping({"/search/os", "/search"})
@@ -56,12 +80,28 @@ public class ProductController {
                     direction = Sort.Direction.DESC
             ) Pageable pageable
     ) {
-        return productOpenSearchService.search(request, pageable);
+        return timed("product.search.duration", "os", () -> productOpenSearchService.search(request, pageable));
     }
 
     @GetMapping("/suggestions/os")
     public ProductSuggestionsResponse getOpenSearchSuggestions(
             @RequestParam("q") String keyword) {
-        return productOpenSearchService.getSuggestions(keyword);
+        return timed("product.suggestions.duration", "os", () -> productOpenSearchService.getSuggestions(keyword));
+    }
+
+    private <T> T timed(String metricName, String engine, Supplier<T> action) {
+        Timer.Sample sample = Timer.start(meterRegistry);
+        String outcome = "success";
+        try {
+            return action.get();
+        } catch (RuntimeException ex) {
+            outcome = "error";
+            throw ex;
+        } finally {
+            sample.stop(Timer.builder(metricName)
+                    .tag("engine", engine)
+                    .tag("outcome", outcome)
+                    .register(meterRegistry));
+        }
     }
 }
