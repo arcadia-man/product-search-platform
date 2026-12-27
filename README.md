@@ -1,178 +1,185 @@
 # Product Search Platform
 
-Spring Boot product catalog with separate MySQL and OpenSearch search paths.
-MySQL is authoritative; OpenSearch is a rebuildable search projection.
+Spring Boot product catalog with separate MySQL and OpenSearch search paths.  
+**MySQL** is the authoritative source of truth; **OpenSearch** is a denormalized, rebuildable read model kept synchronized by **search-indexer** via batch full-rebuild and real-time **Debezium + Kafka CDC**.
 
-## Technical Highlights
-
-- MySQL is the transactional source of truth; OpenSearch stores a denormalized,
-  rebuildable product read model.
-- The standalone search-indexer reads MySQL directly for full rebuilds and
-  consumes Debezium/Kafka events for incremental updates.
-- CDC handlers resolve related-row changes to affected product IDs, then
-  rebuild each projection from the latest MySQL state.
-- Product ID is the OpenSearch document ID, making repeated upserts idempotent.
-- Full rebuilds create a new physical index and switch the `products` alias
-  after bulk indexing succeeds.
-- CDC processing uses manual acknowledgment, up to 3 configurable 1-second
-  retries, and a dead-letter topic; polling is capped at 50 records by default.
-- DB and OpenSearch search/suggestion APIs are separate routes; neither route
-  silently falls back to the other backend.
-- OpenSearch keyword weights are `name` 3x, `sku` 2.5x, `brand` 2x,
-  `categories` 1.5x, `attributes.value` 1.2x, and `description` 1x.
-- OpenSearch search supports brand/category/SKU/attribute/availability and
-  price-range filters, sorting, and zero-based pagination (20 default, 100
-  maximum).
-- OpenSearch suggestions use case-insensitive contains and phrase-prefix
-  matching and return at most 10 deduplicated suggestions.
-- With CDC enabled, MySQL-to-OpenSearch propagation is eventually consistent.
-  Separate DB routes provide a comparison baseline; benchmark results have
-  not been collected.
-- Actuator is included; full-sync progress and indexing/search failures are
-  logged. Custom sync-latency or search-performance metrics are not configured.
-
-## Tech Stack
-
-| Area | Technologies |
-|---|---|
-| Backend | Java 21, Spring Boot 4.2.0, Spring WebMVC, Spring Data JPA, Spring JDBC, Spring Kafka, Actuator |
-| Database | MySQL, Flyway |
-| Search | OpenSearch 3, OpenSearch Java client 3.10.0, full-text search, suggestions, filtering, sorting, pagination |
-| Event pipeline | Apache Kafka 3.9.1, Debezium Connect 3.3.2.Final, CDC, eventual consistency, idempotent indexing, retry/DLQ |
-| Testing | Spring Boot Test, JUnit, Mockito; no Testcontainers dependency |
-| Infrastructure | Docker Compose for OpenSearch, Kafka, and Debezium; MySQL is external |
-| CI/CD | GitHub Actions pull-request workflow |
-
-Actuator provides Micrometer-backed framework instrumentation, but this
-repository does not configure custom indexing/search metrics or a Prometheus
-registry. There are no Prometheus/Grafana Compose services. CI runs MySQL and
-OpenSearch as GitHub Actions service containers rather than using
-Testcontainers.
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    UI[HTML demos] --> API[product-service]
-    API -->|DB routes| DB[(MySQL)]
-    API -->|OS routes| OS[(OpenSearch products alias)]
-    DB -->|direct JDBC full rebuild| IDX[search-indexer]
-    DB -->|binlog| D[Debezium Connect]
-    D --> K[(Kafka)]
-    K --> IDX
-    IDX --> OS
+    UI[Frontend Hub & Demos] --> API[product-service :8080]
+    API -->|MySQL routes| DB[(MySQL 9.6)]
+    API -->|OpenSearch routes| OS[(OpenSearch 3.x alias: products)]
+    DB -->|Full sync JDBC + 4 worker shards| IDX[search-indexer :8081]
+    DB -->|Row binlog| CDC[Debezium Connect :8083]
+    CDC -->|product-changes| K[(Kafka :9092)]
+    K -->|Batch poll + sharded lanes| IDX
+    IDX -->|Bulk upserts / deletes| OS
+    IDX -.->|Poison isolation| DLT[(product-changes.DLT)]
 ```
 
-See [architecture](docs/architecture.md) for boundaries and decisions.
+- **`product-service` (`:8080`)**: Serves static UI demos (`index.html`, `demo-db.html`, `demo-os.html`), relational MySQL search/suggestions, OpenSearch search/suggestions, catalog PATCH API for CDC testing, and Micrometer metrics.
+- **`search-indexer` (`:8081`)**: Standalone pipeline engine handling zero-downtime alias full syncs (`POST /api/v1/sync/full` or `full-sync-on-startup=true`) and multi-threaded, backpressure-aware Kafka CDC indexing.
 
-## Local setup
+See [Architecture](docs/architecture.md) and [OpenSearch Index Design](docs/opensearch-index-design.md).
 
-Requirements: Java 21, Maven, Docker Compose, and a MySQL server reachable on
-port 3306. MySQL remains external so existing catalog data is preserved.
+---
 
-1. Create the database:
+## Production Resilience & Concurrency Engineering (10-Point Design)
 
+Instead of naively raising Kafka consumer `concurrency` to 1000 (which leaves threads idle beyond topic partition count `3` and exhausts DB connections), `search-indexer` pairs **bounded Kafka partition polling** (`max.poll.records=100`) with **key-sharded bounded multithreading** (`ShardedWorkerPool`) and **bulk I/O**:
+
+| # | Problem | Implemented Solution | Verification |
+|---|---|---|---|
+| **1** | **CDC spike** | Kafka batch listener (`setBatchListener(true)`, `max-poll-records=100`) fans out work across 4 bounded worker lanes (`search-indexer.worker-threads=4`). | Verified (`10` rapid bursts drained in `2` batches / `105ms`) |
+| **2** | **OpenSearch overload** | Bounded queue (`worker-queue-capacity=32`) with blocking backpressure, batch barrier wait before next poll, and full-sync `Semaphore` (`workerCount * 2`). | Verified (unit + E2E burst) |
+| **3** | **Poison product** | Malformed JSON, unsupported tables, and permanent OpenSearch `4xx` item errors isolate per record directly to `product-changes.DLT` (`partition 0`) so healthy products continue unblocked. | Verified live (`product-changes.DLT:0:1`, `poison_dlt=1`, lag=`0`) |
+| **4** | **Rapid same-product updates** | Batch coalescing deduplicates `recordsByProductId` across the poll batch, reloading MySQL once per affected product. | Verified live (`10` events -> `8` coalesced / saved) |
+| **5** | **Out-of-order events** | `ProductProjectionReader` reloads latest authoritative MySQL state, and `productId % workerThreads` pins each product ID to one serial lane across partitions. | Verified (`ProductChangeConsumerTest`) |
+| **6** | **Duplicate events** | OpenSearch document `_id` equals MySQL `product_id`, making repeated bulk upserts and deletes idempotent. | Verified (`bulkSync` + replay) |
+| **7** | **Indexer crash** | Auto-commit is disabled (`AckMode.MANUAL_IMMEDIATE`); Kafka offsets commit only after all shard worker futures succeed. | Verified (`ProductChangeConsumerTest`) |
+| **8** | **OpenSearch outage** | `IOException` and retryable bulk statuses (`408`, `429`, `5xx`) abort offset commit and trigger `DefaultErrorHandler` with `ExponentialJitterBackOff`. | Verified (`ProductChangeConsumerTest`, `ProductIndexingServiceTest`) |
+| **9** | **Related entity change** | `findAffectedProductIds` resolves table dependencies (`brands`, `categories`, `inventory`, `warehouses`, etc.), then `findProductsByIds` reloads full projections in 6 batched `IN (...)` queries. | Verified live (`brands/1` update visible in OS in `915.4 ms`) |
+| **10** | **Retry storm** | `ExponentialJitterBackOff` (`1s` → `30s`, `50%`–`150%` jitter, `10` retries) prevents synchronized retry bursts + immediate per-record DLT isolation for permanent errors. | Verified (`ExponentialJitterBackOffTest`) |
+
+---
+
+## Monitoring & Observed Production Telemetry
+
+Both services expose Spring Boot Actuator health details and custom **Micrometer** metrics under `/actuator/metrics`:
+
+- **`product-service` (`http://localhost:8080/actuator/metrics`)**:
+  - `product.search.duration` (`engine=db|os`, `outcome=success|error`, p50/p95/p99 histograms)
+  - `product.suggestions.duration` (`engine=db|os`, `outcome=success|error`, p50/p95/p99 histograms)
+  - `product.catalog.updates` (`entity`, `outcome`)
+- **`search-indexer` (`http://localhost:8081/actuator/metrics`)**:
+  - `search_indexer.full_sync.duration`, `search_indexer.full_sync.last_indexed_count`
+  - `search_indexer.cdc.batch.duration` (`outcome=success|empty|error`), `search_indexer.cdc.bulk.duration`
+  - `search_indexer.cdc.records.received`, `search_indexer.cdc.records.coalesced_saved`, `search_indexer.cdc.records.poison_dlt`, `search_indexer.cdc.records.tombstone`, `search_indexer.cdc.products.synced`
+  - `search_indexer.worker_pool.threads`, `search_indexer.worker_pool.queued_tasks`, `search_indexer.worker_pool.active_threads`
+
+### End-to-End Load Test & Telemetry (10,000 Products, `-Xms256m -Xmx512m`)
+
+- **Concurrent Search Scaling (`c=1` → `c=32`, 8 mixed queries, `size=20`)**:
+  - **`c=1`**: MySQL `14.9 req/s` (`p50 = 64.22 ms`) vs OpenSearch **`145.9 req/s`** (`p50 = 5.95 ms`) — **9.8x**
+  - **`c=8`**: MySQL `43.2 req/s` (`p50 = 173.31 ms`) vs OpenSearch **`685.1 req/s`** (`p50 = 10.61 ms`) — **15.9x**
+  - **`c=16`**: MySQL `47.5 req/s` (`p50 = 286.84 ms`) vs OpenSearch **`949.4 req/s`** (`p50 = 15.14 ms`) — **20.0x**
+  - **`c=32`**: MySQL `47.2 req/s` (`p50 = 610.50 ms`, `p99 = 1,162.82 ms`) vs OpenSearch **`1,143.2 req/s`** (`p50 = 24.46 ms`, `p99 = 62.60 ms`, `0%` errors) — **24.2x throughput**
+- **Concurrent Suggestions (`c=16`, `400` requests)**: MySQL `363.2 req/s` (`p50 = 46.70 ms`) vs OpenSearch **`701.0 req/s`** (`p50 = 19.71 ms`).
+- **Mixed Search + 220-Event CDC Spike (`c=16`)**: OpenSearch sustained **`1,010.9 req/s`** (`p50 = 13.74 ms`, `0%` errors) while `search-indexer` coalesced **`156` / `220`** rapid updates (`70.9%`).
+- **Full Sync (`10,000` products, 4 shard workers, `batch-size=250`)**: **`1.636s`** (~`6,112 products/s`, `green` index).
+- **126,220-Event CDC Spike & Resource Footprint (`-Xmx512m`)**:
+  - Drained `126,220` CDC records across `1,351` batches (`14.48s` total batch time, **`30,604`** coalesced updates saved, consumer lag = **`0`** across all 3 partitions).
+  - Heap & GC: `product-service` `143.5 MB` heap (`208 ms` GC across 36 minor pauses); `search-indexer` `122.6 MB` heap (`60 ms` GC across 51 minor pauses).
+  - `search_indexer.cdc.records.poison_dlt{stage=parse}`: `1.0` (`product-changes.DLT` offset `1` verified isolated with zero partition stall).
+
+See [Performance Benchmark](docs/performance-benchmark.md) for full concurrency breakdown, HikariCP/JVM telemetry, and parity notes.
+
+---
+
+## Live Application & Pipeline Screenshots
+
+### 1. Demo Hub (`http://localhost:8080/index.html`)
+![Product Search Platform Hub](docs/screenshots/hub.png)
+
+### 2. OpenSearch Demo (`http://localhost:8080/demo-os.html`)
+*Query `keyword=Apple`: 11 products in **18ms** (UI end-to-end).*
+![OpenSearch Demo UI](docs/screenshots/demo-os.png)
+
+### 3. MySQL Database Baseline (`http://localhost:8080/demo-db.html`)
+*Query `keyword=Apple`: matching 11 products in **36ms** with full UX parity.*
+![MySQL Database Demo UI](docs/screenshots/demo-db.png)
+
+### 4. Kafka UI — Consumer Group (`product-search-indexer`)
+*Consumer group `STABLE`, 3 assigned partitions on `product-changes`, **Total lag: 0**.*
+![Kafka UI Consumer Group](docs/screenshots/kafka-ui-consumers.png)
+
+### 5. Kafka UI — Topics & Dead-Letter Topic Isolation
+*Shows live `product-changes` (`3` partitions) and `product-changes.DLT` (`1` isolated poison message).*
+![Kafka UI Topics and DLT](docs/screenshots/kafka-ui-topics.png)
+
+---
+
+## Tech Stack
+
+| Area | Technologies |
+|---|---|
+| Backend | Java 21, Spring Boot 4.2.0, Spring WebMVC, Spring Data JPA, Spring JDBC, Spring Kafka, Actuator + Micrometer |
+| Database | MySQL 9.6, Flyway |
+| Search | OpenSearch 3.x, OpenSearch Java Client 3.10.0 |
+| Event Pipeline | Apache Kafka 3.9.1, Debezium Connect 3.3.2.Final, Kafka UI |
+| Testing | JUnit 5, Mockito, MockMvc (hermetic unit tests + `@Tag("integration")` live tests) |
+| CI/CD | GitHub Actions pre-merge workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) |
+
+---
+
+## Local Setup
+
+Requirements: **Java 21**, **Maven**, **Docker Compose**, and **MySQL** running on port `3306` with `log_bin=ON`, `binlog_format=ROW`, `binlog_row_image=FULL`.
+
+1. **Create database:**
    ```sql
-   CREATE DATABASE product_search;
+   CREATE DATABASE IF NOT EXISTS product_search;
    ```
-
-2. Set product-service database credentials if they differ from the local
-   defaults:
-
-   ```bash
-   export SPRING_DATASOURCE_URL=jdbc:mysql://localhost:3306/product_search
-   export SPRING_DATASOURCE_USERNAME=root
-   export SPRING_DATASOURCE_PASSWORD=your-password
-   ```
-
-3. Start OpenSearch, Kafka, Debezium Connect, and Kafka UI with the single
-   infrastructure Compose file:
-
+2. **Start OpenSearch, Kafka, Debezium Connect, and Kafka UI:**
    ```bash
    docker compose -p kafka -f infrastructure/docker-compose.yml up -d
    ```
-
-   Kafka UI is available at `http://localhost:8091`.
-
-4. Start product-service. Flyway applies the catalog migrations and seed data:
-
+3. **Start `product-service` (port `8080`, applies Flyway schema & seed):**
    ```bash
    mvn -f product-service/pom.xml spring-boot:run
    ```
-
-5. Build the initial search index from MySQL:
-
+4. **Optional — Register MySQL Debezium connector for CDC:**
    ```bash
-   DB_URL=jdbc:mysql://localhost:3306/product_search \
-   DB_USER=root DB_PASSWORD=your-password \
-   mvn -f search-indexer/pom.xml spring-boot:run \
-     '-Dspring-boot.run.arguments=--search-indexer.full-sync-on-startup=true,--spring.kafka.admin.auto-create=false'
+   cp infrastructure/env.example.json env.json
+   bash infrastructure/kafka/bootstrap-mysql-cdc.sh --env env.json
    ```
+5. **Start `search-indexer` (port `8081`, initial full sync + real-time CDC):**
+   ```bash
+   mvn -f search-indexer/pom.xml spring-boot:run \
+     '-Dspring-boot.run.arguments=--search-indexer.full-sync-on-startup=true,--search-indexer.cdc.enabled=true'
+   ```
+6. **Open UI & Monitoring:**
+   - Hub & Search Demos: `http://localhost:8080/index.html`
+   - Kafka UI: `http://localhost:8091`
+   - Actuator Metrics: `http://localhost:8080/actuator/metrics` and `http://localhost:8081/actuator/metrics`
 
-6. Open `http://localhost:8080/index.html`. Use `?engine=os` to open the
-   OpenSearch demo directly.
+---
 
-Search-indexer defaults are in
-[`application.properties`](search-indexer/src/main/resources/application.properties).
-Full sync and CDC are disabled by default. For Kafka/CDC setup, follow
-[cdc-pipeline](docs/cdc-pipeline.md).
+## API Routes
 
-### Optional: enable CDC
-
-The external MySQL server must have `log_bin=ON`, `binlog_format=ROW`,
-`binlog_row_image=FULL`, and a unique nonzero `server_id`. Configure these under
-`[mysqld]` in the MySQL server config and restart MySQL. After product-service
-has applied the Flyway migrations, run the tracked bootstrap script. It checks
-the binlog settings, creates a least-privilege CDC account, and registers the
-connector with the local Debezium Connect service:
-
-```bash
-cp infrastructure/env.example.json env.json
-# Edit env.json with your MySQL admin and CDC passwords.
-bash infrastructure/kafka/bootstrap-mysql-cdc.sh --env env.json
-```
-
-`env.json` is ignored by Git. It contains bootstrap connection settings and
-Debezium connector settings in one place. The bootstrap script requires `jq`
-to read it, plus the MySQL CLI and curl. The configured CDC password remains
-the same on subsequent runs.
-
-Start the indexer with both startup actions enabled (full sync first, then
-CDC consumption):
-
-```bash
-DB_URL=jdbc:mysql://localhost:3306/product_search \
-DB_USER=root DB_PASSWORD=your-password \
-mvn -f search-indexer/pom.xml spring-boot:run \
-  '-Dspring-boot.run.arguments=--search-indexer.full-sync-on-startup=true,--search-indexer.cdc.enabled=true'
-```
-
-## API routes
-
-| Backend | Search | Suggestions |
+| Service | Purpose | Route |
 |---|---|---|
-| MySQL | `GET /api/v1/products/search/db` | `GET /api/v1/products/suggestions/db?q=...` |
-| OpenSearch | `GET /api/v1/products/search/os` | `GET /api/v1/products/suggestions/os?q=...` |
+| `product-service` | MySQL search & suggestions | `GET /api/v1/products/search/db`, `GET /api/v1/products/suggestions/db?q=...` |
+| `product-service` | OpenSearch search & suggestions | `GET /api/v1/products/search/os`, `GET /api/v1/products/suggestions/os?q=...` |
+| `product-service` | Catalog test PATCH (triggers CDC) | `PATCH /api/v1/catalog/{entity}/{id}` |
+| `search-indexer` | On-demand full MySQL → OS rebuild | `POST /api/v1/sync/full` |
 
-The two backends are selected by route; there is no engine-switch parameter.
+---
 
 ## Tests
 
-With MySQL available, run each Maven module:
-
+Pre-merge CI runs fast, hermetic unit tests (no DB or OpenSearch needed):
 ```bash
-mvn -f product-service/pom.xml verify
-mvn -f search-indexer/pom.xml verify
+mvn -f product-service/pom.xml test
+mvn -f search-indexer/pom.xml test
 ```
 
-The product-service integration tests also need OpenSearch and a populated
-`products` index/alias. The GitHub Actions workflow provisions these
-dependencies and runs a full sync before testing.
+With live MySQL and OpenSearch running, include `@Tag("integration")` tests:
+```bash
+mvn -f product-service/pom.xml test -Dtest.excludedGroups=""
+mvn -f search-indexer/pom.xml test -Dtest.excludedGroups=""
+```
+
+---
 
 ## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Database design](docs/database-design.md)
+- [OpenSearch index design](docs/opensearch-index-design.md)
 - [Search engineering](docs/search-engineering.md)
 - [CDC pipeline](docs/cdc-pipeline.md)
 - [Failure handling](docs/failure-handling.md)

@@ -21,7 +21,7 @@ jobs:
   # Stage 1: Build, Hermetic Unit Testing & Artifact Packaging (Matrix)
   # =========================================================================
   build-and-test:
-    name: Build & Test (${{ matrix.service }})
+    name: Build & Verify (${{ matrix.service }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -41,11 +41,16 @@ jobs:
           cache: maven
           cache-dependency-path: "**/pom.xml"
 
-      - name: Compile and run hermetic unit tests
-        run: bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f ${{ matrix.service }}/pom.xml test
+      - name: Compile, run hermetic unit tests, and package JAR
+        run: bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f ${{ matrix.service }}/pom.xml verify
 
-      - name: Verify package artifact creation
-        run: bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f ${{ matrix.service }}/pom.xml package -DskipTests
+      - name: Upload Surefire unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.service }}
+          path: ${{ matrix.service }}/target/surefire-reports/*.xml
+          if-no-files-found: ignore
 
   # =========================================================================
   # Stage 2: Code Quality & Static Analysis (SonarQube Ready)
@@ -68,10 +73,10 @@ jobs:
           cache: maven
           cache-dependency-path: "**/pom.xml"
 
-      - name: Verify clean compilation and check warnings
+      - name: Verify clean compilation with compiler lint warnings
         run: |
-          bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f product-service/pom.xml compile
-          bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f search-indexer/pom.xml compile
+          bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f product-service/pom.xml compile -Dmaven.compiler.showWarnings=true
+          bash .github/scripts/mvn-with-central-retry.sh mvn -B -ntp -f search-indexer/pom.xml compile -Dmaven.compiler.showWarnings=true
 
       - name: SonarQube / Quality Gate (if SONAR_TOKEN configured)
         if: env.SONAR_TOKEN != ''

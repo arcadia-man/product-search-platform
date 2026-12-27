@@ -22,6 +22,7 @@ import org.opensearch.client.opensearch.core.search.Hit;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 
@@ -71,7 +72,7 @@ public class ProductOpenSearchService {
                     .toList();
 
             long totalHits = response.hits().total() != null ? response.hits().total().value() : products.size();
-            return new PageImpl<>(products, pageable, totalHits);
+            return new PageImpl<>(products, PageRequest.of(page, size, pageable.getSort()), totalHits);
         } catch (IOException e) {
             log.error("Failed to execute OpenSearch search", e);
             throw new RuntimeException("OpenSearch query failed: " + e.getMessage(), e);
@@ -88,10 +89,10 @@ public class ProductOpenSearchService {
             SearchRequest request = new SearchRequest.Builder()
                     .index(indexName)
                     .query(q -> q.bool(b -> b
-                            .should(s -> s.wildcard(w -> w.field("brand").value("*" + kw + "*")))
-                            .should(s -> s.wildcard(w -> w.field("categories").value("*" + kw + "*")))
+                            .should(s -> s.wildcard(w -> w.field("brand").value("*" + kw + "*").caseInsensitive(true)))
+                            .should(s -> s.wildcard(w -> w.field("categories").value("*" + kw + "*").caseInsensitive(true)))
                             .should(s -> s.matchPhrasePrefix(m -> m.field("name").query(keyword.trim())))
-                            .should(s -> s.wildcard(w -> w.field("sku").value("*" + kw.toUpperCase() + "*")))
+                            .should(s -> s.wildcard(w -> w.field("sku").value("*" + kw + "*").caseInsensitive(true)))
                             .should(s -> s.matchPhrasePrefix(m -> m.field("attributes.value").query(keyword.trim())))
                             .should(s -> s.match(m -> m.field("description").query(FieldValue.of(keyword.trim()))))
                     ))
@@ -197,7 +198,7 @@ public class ProductOpenSearchService {
         }
 
         if (request.brand() != null && !request.brand().isBlank()) {
-            bool.filter(f -> f.term(t -> t.field("brand").value(FieldValue.of(request.brand().trim()))));
+            bool.filter(f -> f.term(t -> t.field("brand").value(FieldValue.of(request.brand().trim())).caseInsensitive(true)));
             hasClause = true;
         }
 
@@ -207,7 +208,7 @@ public class ProductOpenSearchService {
         }
 
         if (request.category() != null && !request.category().isBlank()) {
-            bool.filter(f -> f.term(t -> t.field("categories").value(FieldValue.of(request.category().trim()))));
+            bool.filter(f -> f.term(t -> t.field("categories").value(FieldValue.of(request.category().trim())).caseInsensitive(true)));
             hasClause = true;
         }
 
@@ -219,8 +220,8 @@ public class ProductOpenSearchService {
         if (request.sku() != null && !request.sku().isBlank()) {
             String sku = request.sku().trim();
             bool.filter(f -> f.bool(b -> b
-                    .should(s -> s.term(t -> t.field("sku").value(FieldValue.of(sku))))
-                    .should(s -> s.term(t -> t.field("variants.sku").value(FieldValue.of(sku))))
+                    .should(s -> s.term(t -> t.field("sku").value(FieldValue.of(sku)).caseInsensitive(true)))
+                    .should(s -> s.term(t -> t.field("variants.sku").value(FieldValue.of(sku)).caseInsensitive(true)))
             ));
             hasClause = true;
         }

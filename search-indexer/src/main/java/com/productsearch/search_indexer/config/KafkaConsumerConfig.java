@@ -19,9 +19,8 @@ import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
-import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
-import org.springframework.util.backoff.FixedBackOff;
+import org.springframework.kafka.listener.DefaultErrorHandler;
 
 @Configuration
 @EnableKafka
@@ -32,7 +31,7 @@ public class KafkaConsumerConfig {
             @Value("${spring.kafka.bootstrap-servers:localhost:9092}") String bootstrapServers,
             @Value("${spring.kafka.consumer.group-id:product-search-indexer}") String groupId,
             @Value("${spring.kafka.consumer.auto-offset-reset:earliest}") String autoOffsetReset,
-            @Value("${spring.kafka.consumer.max-poll-records:50}") int maxPollRecords,
+            @Value("${spring.kafka.consumer.max-poll-records:100}") int maxPollRecords,
             @Value("${search-indexer.cdc.max-poll-interval-ms:600000}") int maxPollIntervalMs) {
         Map<String, Object> properties = new HashMap<>();
         properties.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
@@ -62,14 +61,26 @@ public class KafkaConsumerConfig {
     }
 
     @Bean
+    public DeadLetterPublishingRecoverer deadLetterPublishingRecoverer(
+            KafkaTemplate<String, String> kafkaTemplate,
+            @Value("${search-indexer.cdc.dlt-topic:product-changes.DLT}") String deadLetterTopic) {
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+                kafkaTemplate,
+                (record, exception) -> new TopicPartition(deadLetterTopic, 0));
+        recoverer.setFailIfSendResultIsError(true);
+        return recoverer;
+    }
+
+    @Bean
     public ConcurrentKafkaListenerContainerFactory<String, String> kafkaListenerContainerFactory(
             ConsumerFactory<String, String> consumerFactory,
             DefaultErrorHandler kafkaErrorHandler,
-            @Value("${search-indexer.cdc.concurrency:2}") int concurrency) {
+            @Value("${search-indexer.cdc.concurrency:1}") int concurrency) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setConcurrency(concurrency);
+        factory.setBatchListener(true);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         factory.setCommonErrorHandler(kafkaErrorHandler);
         return factory;
@@ -77,18 +88,15 @@ public class KafkaConsumerConfig {
 
     @Bean
     public DefaultErrorHandler kafkaErrorHandler(
-            KafkaTemplate<String, String> kafkaTemplate,
-            @Value("${search-indexer.cdc.dlt-topic:product-changes.DLT}") String deadLetterTopic,
-            @Value("${search-indexer.cdc.retry-interval-ms:1000}") long retryInterval,
-            @Value("${search-indexer.cdc.max-retries:3}") long maxRetries) {
-        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
-                kafkaTemplate,
-                (record, exception) -> new TopicPartition(deadLetterTopic, 0));
-        recoverer.setFailIfSendResultIsError(true);
-
+            DeadLetterPublishingRecoverer deadLetterPublishingRecoverer,
+            @Value("${search-indexer.cdc.retry-initial-interval-ms:1000}") long retryInitialInterval,
+            @Value("${search-indexer.cdc.retry-max-interval-ms:30000}") long retryMaxInterval,
+            @Value("${search-indexer.cdc.retry-multiplier:2.0}") double retryMultiplier,
+            @Value("${search-indexer.cdc.max-retries:10}") long maxRetries) {
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(
-                recoverer,
-                new FixedBackOff(retryInterval, maxRetries));
+                deadLetterPublishingRecoverer,
+                new ExponentialJitterBackOff(
+                        retryInitialInterval, retryMaxInterval, retryMultiplier, maxRetries));
         errorHandler.setCommitRecovered(true);
         return errorHandler;
     }

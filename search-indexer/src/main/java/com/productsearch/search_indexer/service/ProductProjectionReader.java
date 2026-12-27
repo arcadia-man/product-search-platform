@@ -6,6 +6,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -52,6 +53,29 @@ public class ProductProjectionReader {
 
     private final JdbcTemplate jdbcTemplate;
     private final NamedParameterJdbcTemplate namedParameterJdbcTemplate;
+
+    public List<Long> findProductIdsAfterId(long lastId, int limit) {
+        return jdbcTemplate.queryForList(
+                "SELECT id FROM products WHERE id > ? ORDER BY id LIMIT ?",
+                Long.class,
+                lastId,
+                limit
+        );
+    }
+
+    public List<ProductDocument> findProductsByIds(Collection<Long> productIds) {
+        if (productIds == null || productIds.isEmpty()) {
+            return List.of();
+        }
+        List<Long> uniqueIds = productIds.stream().distinct().toList();
+        MapSqlParameterSource parameters = new MapSqlParameterSource("productIds", uniqueIds);
+        List<BaseProduct> products = namedParameterJdbcTemplate.query(
+                baseProductSql() + " WHERE p.id IN (:productIds) ORDER BY p.id",
+                parameters,
+                PRODUCT_ROW_MAPPER
+        );
+        return buildDocuments(products);
+    }
 
     public List<ProductDocument> findProductsAfterId(long lastId, int limit) {
         List<BaseProduct> products = jdbcTemplate.query(
